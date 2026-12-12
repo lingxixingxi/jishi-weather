@@ -9,6 +9,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:x_amap_base/x_amap_base.dart';
 
 import '../data/radar_stations.dart';
+import '../engine/apparent_temperature.dart';
 import '../engine/radar_cross_check.dart';
 import '../engine/radar_verdict.dart';
 import '../models/hourly_weather.dart';
@@ -193,7 +194,7 @@ class StationRadarReading {
   });
 }
 
-/// 地点查询页 —— 方圆 10km 区域天气
+/// 地点查询页 —— 中心点天气（8 源交叉验证）
 class LocationScreen extends StatefulWidget {
   const LocationScreen({super.key});
 
@@ -289,7 +290,6 @@ class _LocationScreenState extends State<LocationScreen> {
   /// 早先这里是 `List<List<HourlyWeather>>`（best_match **单模型**），
   /// 而中心点是 5 源融合 + 雷达定调 —— 两者是**两套逻辑**，
   /// 实测出现「中心 大雨、四个方位全毛毛雨」。现已统一为多源。
-  List<List<MultiModelHourly>> _altHourly = const [];
 
   bool _loading = false;
   String? _error;
@@ -376,6 +376,16 @@ class _LocationScreenState extends State<LocationScreen> {
   List<_DailySummary>? _dailyCache;
   List<MultiModelHourly>? _dailyCacheFor;
 
+  /// 15 天预报（Open-Meteo 日级）—— **懒加载**
+  ///
+  /// 只有用户主动切到「15 天」才拉取，绝不进首屏关键路径。
+  /// 7 天视图仍走 [_dailySummaries] 的多源逐小时聚合（带交叉验证）；
+  /// 15 天退化成**单源**，只给「天气现象 + 温度区间」的粗略趋势 ——
+  /// 免费接口里只有 Open-Meteo 能到 15 天（和风免费版 3 天、彩云免费版 3 天）。
+  List<DailyWeather>? _daily15;
+  bool _show15 = false;
+  bool _loading15 = false;
+
   List<_DailySummary> _dailySummaries() {
     if (_hourlyForecast.isEmpty) return const [];
     if (_dailyCache != null && identical(_dailyCacheFor, _hourlyForecast)) {
@@ -453,6 +463,37 @@ class _LocationScreenState extends State<LocationScreen> {
           '降水 ${precipSum.toStringAsFixed(1)}mm '
           '温度 ${out.last.tempMin?.toStringAsFixed(0)}~${out.last.tempMax?.toStringAsFixed(0)}°');
     }
+    // ⚠️ **补齐 7 天**（2026-11-20 修）：
+    // 降级到国内源时，和风免费版小时预报只有 72 小时，聚合出来往往只有 2~3 天
+    // —— 这就是用户反馈的「切到国内源后未来 7 天只显示 2 天」。
+    // 中央气象台自带 7 天**日**预报，用它把缺的日期补上；
+    // 补进来的日只有「天气现象 + 温度区间」，不参与多源聚合。
+    final nmcDays = _multi.lastNmcWeather?.forecast ?? const <NmcDailyForecast>[];
+    if (out.length < 7 && nmcDays.isNotEmpty) {
+      final have = out.map((d) => ymdKey(d.date)).toSet();
+      var filled = 0;
+      for (final f in nmcDays) {
+        if (out.length >= 7) break;
+        final dt = DateTime.tryParse(f.date);
+        if (dt == null) continue;
+        if (have.contains(ymdKey(dt))) continue;
+        out.add(_DailySummary(
+          date: dt,
+          tempMax: f.maxTemp,
+          tempMin: f.minTemp,
+          precipitationSum: f.precipitation ?? 0,
+          weatherText: f.dayText ?? f.nightText,
+          sourceCount: 1,
+        ));
+        have.add(ymdKey(dt));
+        filled++;
+      }
+      if (filled > 0) {
+        debugPrint('[逐日聚合] 多源只覆盖 ${out.length - filled} 天，'
+            '用中央气象台日预报补足 $filled 天 → 共 ${out.length} 天');
+      }
+    }
+
     _dailyCacheFor = _hourlyForecast;
     _dailyCache = out;
     return out;
@@ -475,25 +516,6 @@ class _LocationScreenState extends State<LocationScreen> {
       }
     }
     return best ?? _centerMulti;
-  }
-
-  /// 取某方位点在给定时刻的预报（无选中时刻则用当前时间）
-  /// 取某个方位点在该时刻的天气
-  ///
-  /// **与中心点同一套判断**：多源融合值 → `effectiveWeatherText`
-  /// （有降水用该源原文、缺失按降水强度分级；无降水用云量共识）。
-  /// 早先这里是把单模型 best_match 的原文直出，才出现同页面两套判法。
-  HourlyWeather? _altAt(int index, DateTime t) {
-    if (index < 0 || index >= _altHourly.length) return null;
-    final m = _nearestMulti(_altHourly[index], t);
-    // 当前小时**实况优先**（与中心点同一口径：实况不与预报平均）；
-    // 未来时刻没有实况，照旧用多源融合值。
-    final now = DateTime.now();
-    final isNow = t.year == now.year &&
-        t.month == now.month &&
-        t.day == now.day &&
-        t.hour == now.hour;
-    return m?.toHourlyWeather(source: '多源融合', preferObservation: isNow);
   }
 
   /// 区域概览的「中心天气」块
@@ -841,73 +863,31 @@ class _LocationScreenState extends State<LocationScreen> {
     }
   }
 
-  /// 核心：中心点 + 4 方位采样（约 5km）→ 拉天气 → 汇总
+  /// 核心：只取中心点 → 拉天气 → 汇总
+  ///
+  /// 2026-11-20 重构：**四个 5km 方位点全部移除**（采样与地图标注一起）。
+  /// 它们原本服务「采样点明细」与「区域最高/最低温」，代价却是每个点一次
+  /// **全源请求** —— 中心 + 四方位是 5 倍耗时。用户确认只需要中心点。
   Future<void> _analyze(GeoPoint center) async {
-    // 4 个方位点，距中心 5km
-    // 纬度 1° ≈ 111km；经度 1° ≈ 111km × cos(纬度)（高纬处经线间距变小）
-    const dLat = 5.0 / 111.0;
-    final dLon = dLat / math.cos(center.lat * math.pi / 180.0).abs().clamp(0.2, 1.0);
-    final points = <({String label, GeoPoint point})>[
-      (label: '中心', point: center),
-      (label: '北 5km', point: GeoPoint(lat: center.lat + dLat, lon: center.lon)),
-      (label: '南 5km', point: GeoPoint(lat: center.lat - dLat, lon: center.lon)),
-      (label: '东 5km', point: GeoPoint(lat: center.lat, lon: center.lon + dLon)),
-      (label: '西 5km', point: GeoPoint(lat: center.lat, lon: center.lon - dLon)),
-    ];
 
     // 行政区划码（气象预警按 6 位 adcode 前缀匹配）——与下面的多源请求**并行**，
     // 走城市仓库的逆地理缓存，不会多花一次请求
     final addrFuture = _cityRepo.addressAt(center.lat, center.lon);
 
-    // 中心点 + 四方位点**都走多源融合**（5 源交叉验证）
-    //
-    // ⚠️ 早先方位点用的是 best_match **单模型**（为了省流量），于是同一张卡片里
-    // 中心与四个点成了**两套数据源 + 两套天气现象判法** —— 实测出现
-    // 「中心 大雨（央台实测 13.5mm/h）、四周全毛毛雨（单模型预报）」这种
-    // 同一时刻相距仅 5km 却自相矛盾的观感。现在两侧同源同判。
-    //
-    // 两者**并行发起**：串行会让首次查询耗时直接相加。
-    final others = points.where((p) => p.label != '中心').toList();
-
     List<MultiModelHourly> centerMulti = const [];
-    List<List<MultiModelHourly>> otherMulti = const [];
 
-    await Future.wait([
-      () async {
-        try {
-          centerMulti = await _multi.fetch(
-            lat: center.lat,
-            lon: center.lon,
-            place: center.name.isEmpty ? '中心' : center.name,
-            forecastDays: 7, // 7 天多源逐小时 → 本地聚合出多源逐日预报
-          );
-          debugPrint('[多源] 中心点 ${centerMulti.length} 个时刻，'
-              '${centerMulti.isEmpty ? 0 : centerMulti.first.sources.length} 源');
-        } catch (e) {
-          debugPrint('[多源] 中心点失败: $e');
-        }
-      }(),
-      () async {
-        try {
-          otherMulti = await _multi.fetchMany(
-            others
-                .map((p) => (lat: p.point.lat, lon: p.point.lon, place: p.label))
-                .toList(),
-            // ⚠️ 方位点只要 **2 天**，不是 7 天：
-            // 它服务的只是「采样明细」与「未来 12 小时」两种展示，
-            // 而 5 源 × 4 点 × 7 天的数据量会让首次查询从十几秒涨到近 30 秒（实测）。
-            // 中心的 7 天仍然保留 —— 7 日预报是它在供。
-            forecastDays: 2,
-          );
-          final n = otherMulti.isEmpty || otherMulti.first.isEmpty
-              ? 0
-              : otherMulti.first.first.sources.length;
-          debugPrint('[多源] 方位点 ${otherMulti.length} 个，各 $n 源');
-        } catch (e) {
-          debugPrint('[多源] 方位点失败: $e');
-        }
-      }(),
-    ]);
+    try {
+      centerMulti = await _multi.fetch(
+        lat: center.lat,
+        lon: center.lon,
+        place: center.name.isEmpty ? '中心' : center.name,
+        forecastDays: 7, // 7 天多源逐小时 → 本地聚合出多源逐日预报
+      );
+      debugPrint('[多源] 中心点 ${centerMulti.length} 个时刻，'
+          '${centerMulti.isEmpty ? 0 : centerMulti.first.sources.length} 源');
+    } catch (e) {
+      debugPrint('[多源] 中心点失败: $e');
+    }
 
     // 注：逐日预报不再调 Open-Meteo 的单源 daily 接口，
     // 改为从上面的 5 源逐小时数据本地聚合（见 _dailySummaries()），
@@ -931,43 +911,26 @@ class _LocationScreenState extends State<LocationScreen> {
       maxPop = centerW!.precipitationProbability;
     }
 
-    // 方位点：**与中心同一套**（多源融合值 + effectiveWeatherText）
-    for (var i = 0; i < others.length; i++) {
-      final list = i < otherMulti.length ? otherMulti[i] : const <MultiModelHourly>[];
-      final w = _nearestMulti(list, now)?.toHourlyWeather(source: '多源融合');
-      samples.add((label: others[i].label, point: others[i].point, weather: w));
-      final t = w?.temperature;
-      if (t != null) temps.add(t);
-      final pop = w?.precipitationProbability;
-      if (pop != null) {
-        maxPop = (maxPop == null || pop > maxPop) ? pop : maxPop;
-      }
-    }
-
-    // 生成「带文字」的标注：直接标出方位 + 温度（无需点击即可读）
-    final markers = <Marker>[];
-    for (final s in samples) {
-      final w = s.weather;
-      final isCenter = s.label == '中心';
-      final tempText = w?.temperature == null ? '--' : '${w!.temperature!.round()}°';
-      markers.add(Marker(
-        position: LatLng(s.point.lat, s.point.lon),
+    // 地图上只保留一个中心标注 —— 字号 17 → 24：
+    // 现在整张图只剩它一个点，不够醒目就等于没有标注。
+    final markers = <Marker>[
+      Marker(
+        position: LatLng(center.lat, center.lon),
         icon: await buildLabelIcon(
-          text: '${s.label} $tempText',
-          color: isCenter ? AppTheme.accent : AppTheme.cyan,
-          textColor: isCenter ? const Color(0xFF14100A) : Colors.white,
-          // 中心点常规字号；东西南北 4 个方位点放大一倍（原 17 -> 34）
-          fontSize: isCenter ? 17 : 34,
+          text: '中心 ${centerW?.temperature == null ? '--' : '${centerW!.temperature!.round()}°'}',
+          color: AppTheme.accent,
+          textColor: const Color(0xFF14100A),
+          fontSize: 24,
         ),
         infoWindow: InfoWindow(
-          title: s.label,
-          snippet: w == null
+          title: '中心',
+          snippet: centerW == null
               ? '无数据'
-              : '${w.weatherText ?? ''} ${w.temperature?.toStringAsFixed(1) ?? '--'}° '
-                  '降水${w.precipitationProbability ?? '--'}%',
+              : '${centerW.weatherText ?? ''} ${centerW.temperature?.toStringAsFixed(1) ?? '--'}° '
+                  '降水${centerW.precipitationProbability ?? '--'}%',
         ),
-      ));
-    }
+      ),
+    ];
 
     // 网格数据（云量+雨量逐小时，用于叠加图层与时间轴动画）
     //
@@ -1004,7 +967,6 @@ class _LocationScreenState extends State<LocationScreen> {
       // 多源与未来预测
       _centerMulti = centerMulti.isEmpty ? null : _nearestMulti(centerMulti, now);
       _hourlyForecast = centerMulti;
-      _altHourly = otherMulti;
       _selectedTime = null; // 换地点后回到「当前时刻」
       _verdict = null;
       _result = _AreaResult(
@@ -1239,7 +1201,7 @@ class _LocationScreenState extends State<LocationScreen> {
   Widget build(BuildContext context) {
     return ScreenScaffold(
       title: '地点查询',
-      subtitle: '方圆 10km 区域天气 · 多地采样交叉验证',
+      subtitle: '中心点实时天气 · 8 源交叉验证',
       children: [
         PanelCard(
           heading: '查询地点',
@@ -1317,8 +1279,41 @@ class _LocationScreenState extends State<LocationScreen> {
     );
   }
 
-  List<Widget> _resultWidgets(_AreaResult r) {
-    return [
+  /// 体感温度文本 —— 用中心点多源的「温度 / 湿度 / 风速」均值**本地点算**
+  ///
+  /// 走 [ApparentTemperature.calculate]（BOM / Steadman 1994），
+  /// 而不是 Open-Meteo 回传的 `apparent_temperature` 字段：
+  /// 公式在这边就能跑，链路一断也照样有值。
+  String _feelsLikeText() {
+    final srcs = _centerMulti?.sources ?? const <ModelForecast>[];
+    double? avg(double? Function(ModelForecast) pick) {
+      final v = srcs.map(pick).whereType<double>().toList();
+      return v.isEmpty ? null : v.reduce((a, b) => a + b) / v.length;
+    }
+
+    final t = avg((s) => s.temperature);
+    if (t == null) return '—';
+    final at = ApparentTemperature.calculate(
+      temperature: t,
+      humidity: avg((s) => s.humidity),
+      windSpeedKmh: avg((s) => s.windSpeed),
+    );
+    return at == null ? '—' : '${at.toStringAsFixed(1)}°';
+  }
+
+  /// 中心点多源某字段的**均值**文本（缺值的源不参与；全缺返回「—」）
+  ///
+  /// 用于区域概览的「体感温度 / 湿度」—— 这三个数原本是 `_AreaResult` 里
+  /// 由 5 个采样点算出来的极值，方位点移除后失去意义，改取中心点是均值。
+  String _avgFieldText(double? Function(ModelForecast) pick, {String suffix = ''}) {
+    final srcs = _centerMulti?.sources ?? const <ModelForecast>[];
+    final v = srcs.map(pick).whereType<double>().toList();
+    if (v.isEmpty) return '—';
+    final avg = v.reduce((a, b) => a + b) / v.length;
+    return '${avg.toStringAsFixed(1)}$suffix';
+  }
+
+  List<Widget> _resultWidgets(_AreaResult r) {    return [
       PanelCard(
         heading: '区域概览',
         child: Column(
@@ -1358,49 +1353,16 @@ class _LocationScreenState extends State<LocationScreen> {
             const SizedBox(height: 14),
             Row(
               children: [
-                _metric('最高温', r.maxTemp == null ? '—' : '${r.maxTemp!.toStringAsFixed(1)}°'),
-                _metric('最低温', r.minTemp == null ? '—' : '${r.minTemp!.toStringAsFixed(1)}°'),
+                // 2026-12-12：方位点移除后，「最高/最低温」只剩中心一个值、两个数字重复。
+                // 换成体感温度与湿度 —— 体感用 BOM/Steadman 公式本地点算（见
+                // engine/apparent_temperature.dart），不依赖境外字段。
+                _metric('体感温度', _feelsLikeText()),
+                _metric('湿度', _avgFieldText((s) => s.humidity, suffix: '%')),
                 _metric('降水概率', r.maxPop == null ? '—' : '${r.maxPop}%'),
               ],
             ),
             // ===== 未来 12 小时逐小时（多源融合）=====
             ..._hourlyStrip(),
-          ],
-        ),
-      ),
-      PanelCard(
-        heading: '采样点明细（中心 + 4 方位）',
-        child: Column(
-          children: [
-            // 选中的未来时刻提示（明细数据会跟随切换）
-            if (_selectedTime != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Row(
-                  children: [
-                    const Icon(Icons.schedule, size: 13, color: AppTheme.accent),
-                    const SizedBox(width: 5),
-                    Text(
-                      '已同步到 ${_selectedTime!.month}/${_selectedTime!.day} '
-                      '${_selectedTime!.hour.toString().padLeft(2, '0')}:00',
-                      style: const TextStyle(
-                          fontSize: 11, color: AppTheme.accent, fontWeight: FontWeight.w600),
-                    ),
-                    const Spacer(),
-                    GestureDetector(
-                      onTap: () => setState(() => _selectedTime = null),
-                      child: const Text('回到当前',
-                          style: TextStyle(fontSize: 10.5, color: AppTheme.textDim)),
-                    ),
-                  ],
-                ),
-              ),
-            // 索引 0 = 中心；1..4 = 北/南/东/西，对应 _altHourly 的下标
-            ...r.samples.asMap().entries.map((e) {
-              final s = e.value;
-              final altIndex = s.label == '中心' ? -1 : e.key - 1;
-              return _sampleRow(s, altIndex: altIndex);
-            }),
           ],
         ),
       ),
@@ -2204,17 +2166,18 @@ class _LocationScreenState extends State<LocationScreen> {
     );
   }
 
-  /// 未来预测面板（逐小时 24h + 逐日 7 天）
-  /// 未来 12 小时逐小时条（放进「区域概览」）
+  /// 未来 24 小时逐小时条（放进「区域概览」）
   ///
   /// 数据来自 5 源多源集合（`_hourlyForecast`）。
-  /// **每格可点选**：选中后区域概览、采样点明细、多源研判都会切到该时刻；
+  /// **每格可点选**：选中后区域概览、多源研判都会切到该时刻；
   /// 再次点选同一格可取消（回到「当前」）。
+  ///
+  /// 2026-11-20：12 小时 → 24 小时（用户反馈 12 小时不够看）。
   List<Widget> _hourlyStrip() {
     final now = DateTime.now();
     final hours = _hourlyForecast
         .where((h) => h.time.isAfter(now.subtract(const Duration(minutes: 30))))
-        .take(12)
+        .take(24)
         .toList();
     if (hours.isEmpty) return const [];
 
@@ -2222,7 +2185,7 @@ class _LocationScreenState extends State<LocationScreen> {
       const SizedBox(height: 14),
       Row(
         children: [
-          const Text('未来 12 小时',
+          const Text('未来 24 小时',
               style: TextStyle(fontSize: 11, color: AppTheme.textFaint, fontWeight: FontWeight.w700)),
           const SizedBox(width: 6),
           Text('${hours.first.sources.length} 源融合',
@@ -2323,24 +2286,171 @@ class _LocationScreenState extends State<LocationScreen> {
   /// 而非单源的 Open-Meteo `daily` 接口，因此天然带多源交叉验证。
   Widget _dailyCard() {
     final days = _dailySummaries();
-    if (days.isEmpty) return const SizedBox.shrink();
+    if (days.isEmpty && _daily15 == null) return const SizedBox.shrink();
 
     return PanelCard(
-      heading: '未来 7 天预报',
+      heading: _show15 ? '未来 15 天预报' : '未来 7 天预报',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Text('${days.first.sourceCount} 源聚合',
-                  style: const TextStyle(fontSize: 10, color: AppTheme.textFaint)),
+              _rangeToggle(),
               const SizedBox(width: 8),
-              const Text('天气现象按当日累计雨量分级（有降水时）',
-                  style: TextStyle(fontSize: 10, color: AppTheme.textFaint)),
+              Expanded(
+                child: Text(
+                  _show15
+                      ? '单源趋势 · 越往后越粗'
+                      : (days.isEmpty
+                          ? '暂无多源日聚合'
+                          : '${days.first.sourceCount} 源聚合 · 按当日累计雨量分级'),
+                  style: const TextStyle(fontSize: 10, color: AppTheme.textFaint),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 6),
-          for (final d in days) _dailyStripRow(d),
+          if (_show15) ..._daily15Rows() else for (final d in days) _dailyStripRow(d),
+        ],
+      ),
+    );
+  }
+
+  /// 7 天 / 15 天切换按钮
+  Widget _rangeToggle() {
+    Widget seg(String label, bool active, VoidCallback onTap) => GestureDetector(
+          onTap: onTap,
+          behavior: HitTestBehavior.opaque,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: active ? AppTheme.accentDim : AppTheme.bgInset,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: active ? AppTheme.accent : AppTheme.borderSoft),
+            ),
+            child: Text(label,
+                style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                    color: active ? AppTheme.accent : AppTheme.textDim)),
+          ),
+        );
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        seg('7 天', !_show15, () => setState(() => _show15 = false)),
+        const SizedBox(width: 6),
+        seg('15 天', _show15, _switchTo15),
+      ],
+    );
+  }
+
+  /// 切到 15 天 —— 首次点击才去拉 Open-Meteo 日级预报，不占首屏时间
+  Future<void> _switchTo15() async {
+    setState(() => _show15 = true);
+    if (_daily15 != null || _loading15) return;
+    final c = _result?.center;
+    if (c == null) return;
+    setState(() => _loading15 = true);
+    try {
+      final d = await _meteo.fetchDaily(lat: c.lat, lon: c.lon, forecastDays: 15);
+      if (!mounted) return;
+      setState(() => _daily15 = d);
+      debugPrint('[逐日] 15 天拉取成功 ${d.length} 天');
+    } catch (e) {
+      debugPrint('[逐日] 15 天拉取失败: $e');
+    } finally {
+      if (mounted) setState(() => _loading15 = false);
+    }
+  }
+
+  /// 15 天预报：**双列卡片网格**
+  ///
+  /// 单列 15 行太长（要滚很久），两列后高度直接减半。
+  /// 每格只给「日期 / 温度区间 / 天气现象」—— 与 7 天视图刻意不同：
+  /// 越远的预报越不可信，堆概率/降水/风速只会显得精确。
+  List<Widget> _daily15Rows() {
+    if (_loading15) {
+      return const [
+        Padding(
+          padding: EdgeInsets.symmetric(vertical: 10),
+          child: Text('加载 15 天…', style: TextStyle(fontSize: 12, color: AppTheme.textFaint)),
+        )
+      ];
+    }
+    final list = _daily15;
+    if (list == null || list.isEmpty) {
+      return const [
+        Padding(
+          padding: EdgeInsets.symmetric(vertical: 10),
+          child: Text('15 天数据暂不可用（需要境外数据源；链路不通时只有 7 天）',
+              style: TextStyle(fontSize: 11.5, color: AppTheme.textFaint)),
+        )
+      ];
+    }
+
+    final out = <Widget>[];
+    for (var i = 0; i < list.length; i += 2) {
+      out.add(IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: _daily15Cell(list[i])),
+            const SizedBox(width: 8),
+            Expanded(
+              child: i + 1 < list.length ? _daily15Cell(list[i + 1]) : const SizedBox(),
+            ),
+          ],
+        ),
+      ));
+      if (i + 2 < list.length) out.add(const SizedBox(height: 6));
+    }
+    return out;
+  }
+
+  /// 15 天双列布局里的单格
+  Widget _daily15Cell(DailyWeather d) {
+    final now = DateTime.now();
+    final isToday = d.date.year == now.year && d.date.month == now.month && d.date.day == now.day;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: AppTheme.bgInset,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: isToday ? AppTheme.accent : AppTheme.borderSoft,
+          width: isToday ? 1.4 : 1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Text(isToday ? '今天' : '周${'一二三四五六日'[d.date.weekday - 1]}',
+                  style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: isToday ? AppTheme.accent : AppTheme.text)),
+              const SizedBox(width: 4),
+              Text('${d.date.month}/${d.date.day}',
+                  style: const TextStyle(fontSize: 9.5, color: AppTheme.textFaint)),
+              const Spacer(),
+              Text(
+                '${d.tempMin?.round() ?? '--'}°~${d.tempMax?.round() ?? '--'}°',
+                style: const TextStyle(
+                    fontSize: 11.5, color: AppTheme.text, fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(d.weatherText ?? '—',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, color: AppTheme.textDim)),
         ],
       ),
     );
@@ -2983,93 +3093,4 @@ class _LocationScreenState extends State<LocationScreen> {
     );
   }
 
-  /// 源名简称（徽章空间有限，避免布局溢出）
-  String _shortSource(String name) {
-    switch (name) {
-      case '中央气象台':
-        return '央台';
-      case '和风天气':
-        return '和风';
-      default:
-        return name.length <= 5 ? name : name.substring(0, 5);
-    }
-  }
-
-  Widget _sampleRow(
-    ({String label, GeoPoint point, HourlyWeather? weather}) s, {
-    int altIndex = -1,
-  }) {
-    final isCenter = s.label == '中心';
-    final sel = _selectedTime;
-    final adopted = _result?.adoptedSource;
-    // 只有「当前时刻」才用雷达定调的最优源；选了未来时刻则改用该时刻的融合值
-    final useAdopted =
-        sel == null && isCenter && adopted != null && _result?.effectiveCenter != null;
-
-    final HourlyWeather? w;
-    if (sel != null) {
-      // 已选未来时刻：中心取 5 源融合，4 个方位取各自单模型同时刻
-      w = isCenter ? _activeMulti?.toHourlyWeather(source: '5 源融合') : _altAt(altIndex, sel);
-    } else {
-      w = useAdopted ? _result!.effectiveCenter : s.weather;
-    }
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 7),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 78,
-            child: Row(
-              children: [
-                Text(s.label,
-                    style: const TextStyle(
-                        fontSize: 12.5, color: AppTheme.textDim, fontWeight: FontWeight.w600)),
-                if (useAdopted) ...[
-                  const SizedBox(width: 3),
-                  Flexible(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: AppTheme.green.withValues(alpha: .15),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      child: Text(_shortSource(adopted),
-                          maxLines: 1,
-                          overflow: TextOverflow.clip,
-                          softWrap: false,
-                          style: const TextStyle(
-                              fontSize: 8, color: AppTheme.green, fontWeight: FontWeight.w700)),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          Expanded(
-            child: Text(w?.weatherText ?? '无数据',
-                style: TextStyle(
-                    fontSize: 13,
-                    color: useAdopted ? AppTheme.green : AppTheme.text,
-                    fontWeight: useAdopted ? FontWeight.w600 : FontWeight.w400)),
-          ),
-          Text(w?.temperature == null ? '—' : '${w!.temperature!.toStringAsFixed(1)}°',
-              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AppTheme.text)),
-          const SizedBox(width: 12),
-          SizedBox(
-            width: 54,
-            child: Text(
-              w?.precipitationProbability == null ? '—' : '${w!.precipitationProbability}%',
-              textAlign: TextAlign.right,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: (w?.precipitationProbability ?? 0) >= 50 ? AppTheme.cyan : AppTheme.textDim,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }

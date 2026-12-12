@@ -96,6 +96,12 @@ class ModelForecast {
 
   final double? temperature;
   final double? humidity; // 相对湿度 %（能见度推算用）
+
+  /// 体感温度 ℃ —— Open-Meteo 的 `apparent_temperature`
+  ///
+  /// 综合气温、湿度、风速与辐射的「人实际感觉到的温度」。
+  /// 只在区域概览展示，不参与研判（研判用真气温）。
+  final double? apparentTemperature;
   final int? precipitationProbability;
   final double? precipitation;
   final double? windSpeed;
@@ -114,6 +120,7 @@ class ModelForecast {
     required this.displayName,
     this.temperature,
     this.humidity,
+    this.apparentTemperature,
     this.precipitationProbability,
     this.precipitation,
     this.windSpeed,

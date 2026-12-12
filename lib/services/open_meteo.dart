@@ -17,6 +17,7 @@ class OpenMeteoService {
   static const List<String> defaultVariables = [
     'temperature_2m',
     'relative_humidity_2m', // 能见度/云量推算所需
+    'apparent_temperature', // 体感温度（区域概览展示）
     'precipitation',
     'precipitation_probability',
     'weather_code',
@@ -486,6 +487,7 @@ class OpenMeteoService {
           displayName: modelDisplayName(m),
           temperature: at('temperature_2m_$m', i),
           humidity: at('relative_humidity_2m_$m', i),
+          apparentTemperature: at('apparent_temperature_$m', i),
           precipitationProbability: at('precipitation_probability_$m', i)?.round(),
           precipitation: at('precipitation_$m', i),
           windSpeed: at('wind_speed_10m_$m', i),
