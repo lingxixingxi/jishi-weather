@@ -14,18 +14,35 @@ class OpenMeteoService {
   static const String _forecastUrl = 'https://api.open-meteo.com/v1/forecast';
 
   /// 默认变量集（覆盖出行研判 + 赛道/摄影所需的免费变量）
+  ///
+  /// 2026-12-12 补全：原来只有 11 项，**雨雪不分**（只请求合并的 `precipitation`），
+  /// 于是「下雪」永远要靠天气码或气温去猜。现在补上 Open-Meteo 分开给的
+  /// `rain` / `snowfall` / `showers`，雪天可以直接读降雪量。
+  ///
+  /// 其余补的几项都是免费且研判会用到的：气压、露点、紫外线、昼夜。
+  /// 刻意**没加**的：`snow_depth`（国内多数地区无积雪）、
+  /// `freezing_level_height`（专业参数，界面用不上）、`cape`（雷暴已由天气码表达）。
   static const List<String> defaultVariables = [
     'temperature_2m',
     'relative_humidity_2m', // 能见度/云量推算所需
     'apparent_temperature', // 体感温度（区域概览展示）
+    'dew_point_2m', // 露点：判断结露/起雾
     'precipitation',
     'precipitation_probability',
+    // ↓ 雨雪分离（2026-12-12 加）：precipitation 是三者之和，
+    //   只有分开才能区分「小雨」和「小雪」
+    'rain',
+    'snowfall', // 单位 cm（水当量 mm ≈ snowfall / 0.7）
+    'showers', // 阵性降水
     'weather_code',
+    'pressure_msl', // 海平面气压
     'wind_speed_10m',
     'wind_direction_10m',
     'wind_gusts_10m',
     'visibility',
     'cloud_cover',
+    'uv_index', // 紫外线（摄影/出行）
+    'is_day', // 昼夜（图标与研判用）
   ];
 
   final http.Client _client;
@@ -102,12 +119,42 @@ class OpenMeteoService {
     final gust = numList('wind_gusts_10m');
     final vis = numList('visibility');
     final cloud = numList('cloud_cover');
+    // 2026-12-12 补全
+    final humidity = numList('relative_humidity_2m');
+    final apparent = numList('apparent_temperature');
+    final rainArr = numList('rain');
+    final snowArr = numList('snowfall');
+    final showerArr = numList('showers');
+    final pressArr = numList('pressure_msl');
+    final dewArr = numList('dew_point_2m');
+    final uvArr = numList('uv_index');
+    final isDayArr = numList('is_day');
 
     final out = <HourlyWeather>[];
     for (var i = 0; i < times.length; i++) {
       final v = (i < vis.length ? vis[i] : null);
       final wc = (i < code.length ? code[i]?.toInt() : null);
       final p = (i < precip.length ? precip[i] : null);
+      final rainMm = i < rainArr.length ? rainArr[i] : null;
+      final snowCm = i < snowArr.length ? snowArr[i] : null;
+
+      // ⚠️ 雨雪判定（2026-12-12 修）：原来这里写死 `'雨'`，
+      // 于是整条链上**永远没有雪**。现在按 Open-Meteo 分开给的
+      // rain / snowfall 判断；两个都没有时再退回气温兜底。
+      String precipType;
+      if ((p ?? 0) <= 0) {
+        precipType = '无';
+      } else if ((snowCm ?? 0) > 0 && (rainMm ?? 0) <= 0) {
+        precipType = '雪';
+      } else if ((snowCm ?? 0) > 0 && (rainMm ?? 0) > 0) {
+        precipType = '雨夹雪';
+      } else if ((i < temp.length ? temp[i] : null) != null &&
+          (i < temp.length ? temp[i]! : 99) <= 0.5) {
+        precipType = '雪'; // 零下不可能下雨，兜底判雪
+      } else {
+        precipType = '雨';
+      }
+
       out.add(HourlyWeather(
         place: place.isEmpty ? '${lat.toStringAsFixed(2)},${lon.toStringAsFixed(2)}' : place,
         lat: lat,
@@ -117,7 +164,7 @@ class OpenMeteoService {
         temperature: i < temp.length ? temp[i] : null,
         precipitation: p,
         precipitationProbability: (i < pop.length ? pop[i]?.toInt() : null),
-        precipitationType: (p != null && p > 0) ? '雨' : '无',
+        precipitationType: precipType,
         windSpeed: i < wind.length ? wind[i] : null,
         windDirection: (i < windDir.length ? windDir[i]?.toInt() : null),
         windGust: i < gust.length ? gust[i] : null,
@@ -125,6 +172,16 @@ class OpenMeteoService {
         cloudCover: i < cloud.length ? cloud[i] : null,
         weatherCode: wc,
         weatherText: wc == null ? null : wmoCodeText[wc],
+        // 2026-12-12 补全
+        humidity: i < humidity.length ? humidity[i] : null,
+        apparentTemperature: i < apparent.length ? apparent[i] : null,
+        rain: rainMm,
+        snowfall: snowCm,
+        showers: i < showerArr.length ? showerArr[i] : null,
+        pressure: i < pressArr.length ? pressArr[i] : null,
+        dewPoint: i < dewArr.length ? dewArr[i] : null,
+        uvIndex: i < uvArr.length ? uvArr[i] : null,
+        isDay: i < isDayArr.length && isDayArr[i] != null ? isDayArr[i]! >= 0.5 : null,
       ));
     }
     return out;
@@ -488,6 +545,13 @@ class OpenMeteoService {
           temperature: at('temperature_2m_$m', i),
           humidity: at('relative_humidity_2m_$m', i),
           apparentTemperature: at('apparent_temperature_$m', i),
+          rain: at('rain_$m', i),
+          snowfall: at('snowfall_$m', i),
+          showers: at('showers_$m', i),
+          pressure: at('pressure_msl_$m', i),
+          dewPoint: at('dew_point_2m_$m', i),
+          uvIndex: at('uv_index_$m', i),
+          isDay: at('is_day_$m', i) == null ? null : at('is_day_$m', i)! >= 0.5,
           precipitationProbability: at('precipitation_probability_$m', i)?.round(),
           precipitation: at('precipitation_$m', i),
           windSpeed: at('wind_speed_10m_$m', i),
@@ -755,6 +819,25 @@ class DailyWeather {
     if (p < 50) return '大雨';
     if (p < 100) return '暴雨';
     return '大暴雨';
+  }
+
+  /// 日累计**降雪**分级（水当量 mm/24h，GB/T 28592 日降雪量）
+  ///
+  /// 为什么要单独一套：`dailyLevelOf` 分的是**日雨量**，下雪天它照样返回「小雨」。
+  /// Open-Meteo 的 `precipitation` 是**融化后的水当量**，所以两套界限只是数值不同，
+  /// 输入可以直接复用。
+  ///
+  /// 界限（mm 水当量）：<0.1 无雪｜0.1~2.5 小雪｜2.5~5 中雪｜5~10 大雪
+  /// ｜10~20 暴雪｜20~30 大暴雪｜≥30 特大暴雪
+  static String dailySnowLevelOf(double? mm) {
+    final p = mm ?? 0;
+    if (p < 0.1) return '无雪';
+    if (p < 2.5) return '小雪';
+    if (p < 5) return '中雪';
+    if (p < 10) return '大雪';
+    if (p < 20) return '暴雪';
+    if (p < 30) return '大暴雪';
+    return '特大暴雪';
   }
 
   /// 降水强度描述（按日累计量粗分）

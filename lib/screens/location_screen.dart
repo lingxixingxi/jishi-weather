@@ -435,15 +435,29 @@ class _LocationScreenState extends State<LocationScreen> {
         (m) => m.time.hour >= 12 && m.time.hour <= 15,
         orElse: () => list[list.length ~/ 2],
       );
+
+      // ⚠️ **降水形态判定**（2026-12-12 补）：
+      // 原来「有降水 → 按日雨量分级」这条链里**根本没有雪** ——
+      // `dailyLevelOf` 只会返回「无雨/小雨/中雨/大雨/暴雨/大暴雨」，
+      // 于是冬天 3mm 的雪显示成「小雨」（用户反馈）。
+      //
+      // 形态交给 `MultiModelHourly.precipitationKind`（看 snowfall / rain / 气温），
+      // 这里再用**全天口径**兜一层：全天最高温都 ≤ 0.5°C，落下来的不可能是雨。
+      final dayMaxTemp = temps.isEmpty ? null : temps.reduce((a, b) => a > b ? a : b);
+      final kind = midday.precipitationKind;
+      final isSnowy =
+          kind == '雪' || (dayMaxTemp != null && dayMaxTemp <= 0.5 && precipSum >= 0.1);
+      final isSleet = !isSnowy && kind == '雨夹雪';
+
       final String? text;
-      final hasRain = precipSum >= 0.5; // 当天累计 >= 0.5mm 视为有降水
+      final hasRain = precipSum >= 0.1;
       if (hasRain) {
-        // ⚠️ 必须按**日累计**分级（`dailyLevelOf`），不能用「中午那一小时」的
-        // 小时分级 —— 两者界限差一个量级：日累计 8mm 是「小雨」，而 8mm/h
-        // 已经是「中雨」。原实现取中午小时的融合降水（模式预报常年 0.5~1mm/h），
-        // 于是整周 7 天全显示「小雨」（用户实测反馈）；实际 9/26 当天累计
-        // 31.8mm，按日口径本应是「大雨」。
-        text = DailyWeather.dailyLevelOf(precipSum);
+        // ⚠️ 必须按**日累计**分级（`dailyLevelOf` / `dailySnowLevelOf`），
+        // 不能用「中午那一小时」的小时分级 —— 两者界限差一个量级：
+        // 日累计 8mm 是「小雨」，而 8mm/h 已经是「中雨」。
+        text = isSnowy
+            ? DailyWeather.dailySnowLevelOf(precipSum)
+            : (isSleet ? '雨夹雪' : DailyWeather.dailyLevelOf(precipSum));
       } else {
         text = midday.consensusWeatherText;
       }
@@ -2303,7 +2317,7 @@ class _LocationScreenState extends State<LocationScreen> {
                       ? '单源趋势 · 越往后越粗'
                       : (days.isEmpty
                           ? '暂无多源日聚合'
-                          : '${days.first.sourceCount} 源聚合 · 按当日累计雨量分级'),
+                          : '${days.first.sourceCount} 源聚合 · 按当日累计降水量分级'),
                   style: const TextStyle(fontSize: 10, color: AppTheme.textFaint),
                   overflow: TextOverflow.ellipsis,
                 ),

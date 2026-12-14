@@ -24,6 +24,35 @@ class HourlyWeather {  /// 地点名（或 "纬度,经度"）
   final double? cloudCover; // %
   final int? weatherCode; // WMO 代码
 
+  // ===== 2026-12-12 补全（与 ModelForecast 对齐，所有页面共用这些字段） =====
+
+  /// 相对湿度 % —— 结露/起雾判断
+  final double? humidity;
+
+  /// 体感温度 ℃（BOM / Steadman 公式或源自带）
+  final double? apparentTemperature;
+
+  /// 降雨量 mm（不含雪与阵雨）
+  final double? rain;
+
+  /// 降雪量 **cm**（水当量 mm ≈ cm / 0.7）
+  final double? snowfall;
+
+  /// 阵性降水 mm
+  final double? showers;
+
+  /// 海平面气压 hPa
+  final double? pressure;
+
+  /// 露点 ℃
+  final double? dewPoint;
+
+  /// 紫外线指数
+  final double? uvIndex;
+
+  /// 是否白天
+  final bool? isDay;
+
   /// 数据源标识：open-meteo / ecmwf / qweather / nmc
   final String source;
 
@@ -44,6 +73,15 @@ class HourlyWeather {  /// 地点名（或 "纬度,经度"）
     this.weatherText,
     this.cloudCover,
     this.weatherCode,
+    this.humidity,
+    this.apparentTemperature,
+    this.rain,
+    this.snowfall,
+    this.showers,
+    this.pressure,
+    this.dewPoint,
+    this.uvIndex,
+    this.isDay,
   });
 
   /// 降水强度分级（mm/h）—— 与 Python 版 `降水强度分级()` 保持一致
@@ -102,6 +140,32 @@ class ModelForecast {
   /// 综合气温、湿度、风速与辐射的「人实际感觉到的温度」。
   /// 只在区域概览展示，不参与研判（研判用真气温）。
   final double? apparentTemperature;
+
+  // ===== 2026-12-12 补全的气象要素 =====
+
+  /// 降雨量 mm（不含雪与阵雨）
+  ///
+  /// 与 [snowfall] / [showers] 分开计 —— 三者之和才是 `precipitation`。
+  /// **雨雪分家的关键**：光有 `precipitation` 无法判断下的是雨还是雪。
+  final double? rain;
+
+  /// 降雪量 **cm**（Open-Meteo 口径；水当量 mm ≈ cm / 0.7）
+  final double? snowfall;
+
+  /// 阵性降水量 mm
+  final double? showers;
+
+  /// 海平面气压 hPa
+  final double? pressure;
+
+  /// 露点温度 ℃ —— 与气温的差值越小越容易起雾/结露
+  final double? dewPoint;
+
+  /// 紫外线指数（0~11+）
+  final double? uvIndex;
+
+  /// 是否白天（Open-Meteo 的 `is_day`，1/0）
+  final bool? isDay;
   final int? precipitationProbability;
   final double? precipitation;
   final double? windSpeed;
@@ -121,6 +185,13 @@ class ModelForecast {
     this.temperature,
     this.humidity,
     this.apparentTemperature,
+    this.rain,
+    this.snowfall,
+    this.showers,
+    this.pressure,
+    this.dewPoint,
+    this.uvIndex,
+    this.isDay,
     this.precipitationProbability,
     this.precipitation,
     this.windSpeed,
@@ -272,6 +343,62 @@ class MultiModelHourly {
   double? get windGust => _mean((s) => s.windGust);
   double? get visibility => _mean((s) => s.visibility);
   double? get cloudCover => _mean((s) => s.cloudCover);
+
+  // ===== 2026-12-12 补全：与 ModelForecast 对齐的聚合值 =====
+  double? get humidity => _mean((s) => s.humidity);
+  double? get apparentTemperature => _mean((s) => s.apparentTemperature);
+  double? get rain => _mean((s) => s.rain);
+  double? get snowfall => _mean((s) => s.snowfall);
+  double? get showers => _mean((s) => s.showers);
+  double? get pressure => _mean((s) => s.pressure);
+  double? get dewPoint => _mean((s) => s.dewPoint);
+  double? get uvIndex => _mean((s) => s.uvIndex);
+
+  /// 是否白天 —— 取多数源（isDay 是布尔，不适用均值）
+  bool? get isDay {
+    final flags = sources.map((s) => s.isDay).whereType<bool>().toList();
+    if (flags.isEmpty) return null;
+    return flags.where((f) => f).length * 2 > flags.length;
+  }
+
+  /// 当天是否**雪天** —— 供逐日聚合判定「小雪/中雪」而不是「小雨」
+  ///
+  /// 三条判据任一成立即算雪：
+  /// ① 降雪量 > 0（Open-Meteo 的 `snowfall`，最可靠）
+  /// ② 多数源天气码 ∈ {71,73,75,77,85,86}
+  /// ③ 气温 ≤ 0.5°C 且有降水（零下不可能下雨，兜底）
+  bool get isSnowy {
+    if ((snowfall ?? 0) > 0) return true;
+    const snowCodes = {71, 73, 75, 77, 85, 86};
+    final codes = sources.map((s) => s.weatherCode).whereType<int>().toList();
+    if (codes.isNotEmpty && codes.where(snowCodes.contains).length * 2 > codes.length) {
+      return true;
+    }
+    final t = temperature;
+    return t != null && t <= 0.5 && (precipitation ?? 0) > 0;
+  }
+
+  /// 降水形态：`无` / `雨` / `雪` / `雨夹雪`
+  ///
+  /// 判据顺序（前两条来自 Open-Meteo 分开给的 rain / snowfall，最可靠）：
+  /// 1. 雨与雪同时 > 0 → 雨夹雪
+  /// 2. 只有雪 > 0 → 雪
+  /// 3. 没有分开数据时按气温兜底：≤0.5°C 判雪；0.5~2°C 是**冻结边缘**，判雨夹雪
+  ///    （这正是 12/16 那种「0~2°C、4mm」的日子 —— 光看雨量会说成小雨）
+  String get precipitationKind {
+    if ((precipitation ?? 0) <= 0) return '无';
+    final snowMm = snowfall ?? 0;
+    final rainMm = rain ?? 0;
+    if (snowMm > 0 && rainMm > 0) return '雨夹雪';
+    if (snowMm > 0) return '雪';
+    final t = temperature;
+    if (t != null) {
+      if (t <= 0.5) return '雪';
+      if (t < 2.0) return '雨夹雪';
+    }
+    return '雨';
+  }
+
   int? get precipitationProbability {
     final v = _values((s) => s.precipitationProbability?.toDouble());
     if (v.isEmpty) return null;
@@ -454,6 +581,16 @@ class MultiModelHourly {
             sourceText: obs.weatherText,
             sourcePrecipitation: obs.precipitation,
           ),
+          // 2026-12-12 补全
+          humidity: obs.humidity,
+          apparentTemperature: obs.apparentTemperature,
+          rain: obs.rain,
+          snowfall: obs.snowfall,
+          showers: obs.showers,
+          pressure: obs.pressure,
+          dewPoint: obs.dewPoint,
+          uvIndex: obs.uvIndex,
+          isDay: obs.isDay,
         );
       }
     }
@@ -480,6 +617,16 @@ class MultiModelHourly {
       cloudCover: consensusCloudCover ?? cloudCover,
       weatherCode: codes.isEmpty ? null : codes.first,
       weatherText: effectiveText,
+      // 2026-12-12 补全：多源均值 / 多数票
+      humidity: humidity,
+      apparentTemperature: apparentTemperature,
+      rain: rain,
+      snowfall: snowfall,
+      showers: showers,
+      pressure: pressure,
+      dewPoint: dewPoint,
+      uvIndex: uvIndex,
+      isDay: isDay,
     );
   }
 }
